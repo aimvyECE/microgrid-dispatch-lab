@@ -1,10 +1,15 @@
 """Deterministic single-bus dispatch research prototype. All quantities per interval."""
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import io
+import math
 import argparse
 import csv
 import json
 from pathlib import Path
 import numpy as np
+import scipy
 from scipy.optimize import linprog
 from scipy.sparse import lil_matrix
 
@@ -96,30 +101,116 @@ def synthetic_day():
     return load, pv, price, carbon
 
 
+CSV_COLUMNS = ('timestamp_utc', 'load_kwh', 'pv_kwh', 'price_eur_per_kwh',
+               'carbon_kgco2e_per_kwh')
+
+
+def read_profile(path, interval_minutes):
+    """Read a continuous UTC profile with explicit energy units; never impute."""
+    if not isinstance(interval_minutes, int) or not 1 <= interval_minutes <= 1440:
+        raise ValueError('Interval minutes must be an integer from 1 to 1440')
+    raw = path.read_bytes()
+    reader = csv.reader(io.StringIO(raw.decode('utf-8-sig'), newline=''), strict=True)
+    if next(reader, None) != list(CSV_COLUMNS):
+        raise ValueError('Expected CSV header: ' + ','.join(CSV_COLUMNS))
+    timestamps = []
+    values = []
+    previous = None
+    for row in reader:
+        location = f'CSV line {reader.line_num}'
+        if len(row) != len(CSV_COLUMNS):
+            raise ValueError(f'{location}: expected five fields')
+        try:
+            timestamp = datetime.strptime(row[0], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+            # Enforce the documented canonical representation, including padding.
+            if timestamp.strftime('%Y-%m-%dT%H:%M:%SZ') != row[0]:
+                raise ValueError()
+        except ValueError:
+            raise ValueError(f'{location}: timestamp must be YYYY-MM-DDTHH:MM:SSZ (UTC)') from None
+        if previous is not None and timestamp - previous != timedelta(minutes=interval_minutes):
+            raise ValueError(f'{location}: timestamps must be strictly increasing at the declared interval; no gaps or duplicates')
+        try:
+            numbers = [float(x) for x in row[1:]]
+        except ValueError:
+            raise ValueError(f'{location}: invalid numeric field') from None
+        if any(not math.isfinite(x) or x < 0 for x in numbers):
+            raise ValueError(f'{location}: numeric fields must be finite and nonnegative')
+        previous = timestamp
+        timestamps.append(row[0])
+        values.append(numbers)
+    if not values:
+        raise ValueError('CSV contains no intervals')
+    inputs = tuple(np.asarray(values, dtype=float).T)
+    return inputs, timestamps, sha256(raw).hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, default=Path('results'))
+    parser.add_argument('--input-csv', type=Path, help='Continuous UTC profile, see README')
+    parser.add_argument('--interval-minutes', type=int, help='Explicit interval length for --input-csv')
     args = parser.parse_args()
-    args.output.mkdir(parents=True, exist_ok=True)
-    inputs = synthetic_day()
+    if (args.input_csv is None) != (args.interval_minutes is None):
+        parser.error('--input-csv and --interval-minutes must be supplied together')
+    imported = args.input_csv is not None
+    battery = Battery()
+    if imported:
+        try:
+            for name in ('summary.json', 'dispatch.csv', 'profile.json'):
+                target = args.output / name
+                if (args.input_csv.resolve() == target.resolve() or
+                        (target.exists() and args.input_csv.samefile(target))):
+                    raise ValueError('Input CSV must not be an output file')
+            inputs, timestamps, source_hash = read_profile(args.input_csv, args.interval_minutes)
+        except (OSError, UnicodeError, csv.Error, ValueError) as exc:
+            parser.error(str(exc))
+        hours = args.interval_minutes / 60
+    else:
+        inputs = synthetic_day()
+        timestamps = list(range(24))
+        hours = 1.0
     scenarios = {
-        'grid_only': (inputs[0], np.zeros(24), inputs[2], inputs[3], Battery(0, 0), 0),
+        'grid_only': (inputs[0], np.zeros(len(timestamps)), inputs[2], inputs[3], Battery(0, 0), 0),
         'solar_only': (*inputs, Battery(0, 0), 0),
-        'solar_battery_cost': (*inputs, Battery(), 0),
-        'solar_battery_carbon': (*inputs, Battery(), 0.2),
+        'solar_battery_cost': (*inputs, battery, 0),
+        'solar_battery_carbon': (*inputs, battery, 0.2),
     }
-    results = {name: solve(*params) for name, params in scenarios.items()}
-    (args.output/'summary.json').write_text(json.dumps(results, indent=2)+'\n')
-    with (args.output/'dispatch.csv').open('w', newline='') as f:
+    results = {name: solve(*params, hours=hours) for name, params in scenarios.items()}
+    args.output.mkdir(parents=True, exist_ok=True)
+    (args.output/'summary.json').write_text(json.dumps(results, indent=2)+'\n', encoding='utf-8')
+    with (args.output/'dispatch.csv').open('w', newline='', encoding='utf-8') as f:
         writer = csv.writer(f)
-        writer.writerow(['scenario', 'hour', 'load_kwh', 'pv_kwh', 'grid_kwh', 'charge_kwh', 'discharge_kwh', 'curtailed_kwh', 'soc_kwh'])
+        header = ['scenario', 'timestamp_utc' if imported else 'hour', 'load_kwh', 'pv_kwh',
+                  'grid_kwh', 'charge_kwh', 'discharge_kwh', 'curtailed_kwh', 'soc_kwh']
+        if imported:
+            header += list(CSV_COLUMNS[3:])
+        writer.writerow(header)
         for name, result in results.items():
-            for t in range(24):
-                writer.writerow([name, t, scenarios[name][0][t], scenarios[name][1][t],
-                                 *[result['dispatch'][key][t] for key in ('grid','charge','discharge','curtailed','soc')]])
+            for t, timestamp in enumerate(timestamps):
+                row = [name, timestamp, scenarios[name][0][t], scenarios[name][1][t],
+                       *[result['dispatch'][key][t] for key in ('grid','charge','discharge','curtailed','soc')]]
+                if imported:
+                    row += [inputs[2][t], inputs[3][t]]
+                writer.writerow(row)
+    # Always mark source kind so rerunning synthetic data into a prior output
+    # directory cannot silently leave imported-profile provenance behind.
+    profile = {
+        'source_kind': 'user_provided_csv' if imported else 'synthetic_day',
+        'software_versions': {'numpy': np.__version__, 'scipy': scipy.__version__},
+        'input_sha256': source_hash if imported else None,
+        'interval_minutes': args.interval_minutes if imported else 60,
+        'interval_count': len(timestamps),
+        'first_interval_start_utc': timestamps[0] if imported else None,
+        'last_interval_start_utc': timestamps[-1] if imported else None,
+        'battery_scenarios': {name: asdict(params[4]) for name, params in scenarios.items()},
+        'carbon_price_eur_per_kgco2e': {name: params[5] for name, params in scenarios.items()},
+        'interpretation': 'Perfect-foresight scenario, not a measured saving or investment forecast.',
+    }
+    (args.output/'profile.json').write_text(json.dumps(profile, indent=2)+'\n', encoding='utf-8')
     for name, result in results.items():
         m = result['metrics']
         print(f"{name:26s} bill={m['grid_bill_eur']:.2f} EUR | grid emissions={m['operational_grid_kgco2e']:.2f} kgCO2e")
+
 
 if __name__ == '__main__':
     main()

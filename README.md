@@ -20,7 +20,47 @@ python -m unittest discover -s tests -v
 python microgrid.py --output results
 ```
 
-The CLI writes `summary.json` (metrics and dispatch) and `dispatch.csv` (auditable time steps). It does not access a network, an account, an API or a real energy device. An example output is committed in `examples/synthetic_day/`.
+The CLI writes `summary.json` (metrics and dispatch), `dispatch.csv` (auditable time steps) and `profile.json` (source type, interval and scenario parameters). It does not access a network, an account, an API or a real energy device. An example output is committed in `examples/synthetic_day/`.
+
+## Use your own measured or scenario profile
+
+Prepare a UTF-8 comma-separated CSV with exactly these columns, in this order:
+
+```csv
+timestamp_utc,load_kwh,pv_kwh,price_eur_per_kwh,carbon_kgco2e_per_kwh
+2026-01-01T00:00:00Z,2,0,0.2,0.1
+2026-01-01T00:30:00Z,3,1,0.4,0.2
+2026-01-01T01:00:00Z,1,3,0.1,0.3
+```
+
+```sh
+python microgrid.py --input-csv examples/import_profile/synthetic_half_hour.csv --interval-minutes 30 --output results/import-profile
+```
+
+The bundled three-row example is **invented**, not meter data. Its grid-only bill
+is EUR 1.70 and its solar-only bill is EUR 1.20, calculated directly from the
+listed energy and prices. For your own file:
+
+- Timestamps refer to interval starts, formatted as UTC with a trailing
+  `Z`. Convert local time (including daylight-saving changes) before importing.
+- Set the actual fixed interval length, in whole minutes (1–1440). Missing,
+  duplicate or out-of-order timestamps fail rather than being silently filled.
+- Load and PV must be **energy per interval (kWh)**, not kW. For average power
+  in kW, multiply by interval duration in hours before creating the file.
+  Tariffs use EUR/kWh; carbon intensity uses kgCO₂e/kWh. Empty, negative,
+  infinite and NaN values are rejected; negative prices remain outside this
+  model's assumptions.
+- The four existing scenarios use the same input horizon, default battery
+  settings and carbon weights. For example, a 4 kW battery can charge at most
+  2 kWh during a 30-minute interval.
+- `dispatch.csv` retains timestamps, tariff and carbon signals; `profile.json`
+  records the exact input-byte SHA-256, interval length/count, first and last
+  interval start and battery/carbon assumptions. Keep the original locally.
+  No upload or external API is involved. Use a new output directory for each run;
+  imported outputs contain the supplied time series and may be sensitive.
+- This is still perfect-foresight dispatch with no export, no network
+  constraints and no investment model. Measured input data do not turn its
+  modelled costs into actual savings. No external dataset is bundled.
 
 ## Parameter sensitivity, with auditable baselines
 
@@ -122,7 +162,7 @@ These document the numerical building blocks, not the invented input data. Depen
 
 ## Useful next experiments
 
-1. Import a licensed measured demand/PV dataset and document timezone, missing values and sampling interval.
+1. Validate the CSV importer against a licensed measured demand/PV dataset and document source, timezone and sampling interval.
 2. Compare rolling-horizon dispatch with the perfect-foresight bound.
 3. Add annualized investment costs and sensitivities before discussing economic feasibility.
 4. Test marginal versus average emissions assumptions and report uncertainty.
